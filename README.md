@@ -1,12 +1,42 @@
-# media-fleet
+<h1 align="center">Media Fleet</h1>
 
-`fleet` keeps a fleet of OpenWrt relay routers upgraded and reachable. It is one program for Windows, macOS and Linux, with a menu for everyday work and commands for everything else.
+<p align="center">
+  <strong>Wi-Fi for media devices that only have Ethernet</strong><br>
+  One program that keeps a fleet of OpenWrt relay routers upgraded and reachable.
+</p>
 
-Deutsche Schritt-für-Schritt-Anleitung: [ANLEITUNG.md](ANLEITUNG.md).
+<p align="center">
+  <a href="https://github.com/hm-edu/media-fleet/actions/workflows/ci.yml"><img src="https://github.com/hm-edu/media-fleet/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/hm-edu/media-fleet/releases/latest"><img src="https://img.shields.io/github/v/release/hm-edu/media-fleet?label=release" alt="Latest release"></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License: GPL-3.0-or-later"></a>
+</p>
+
+<p align="center">
+  <a href="#getting-started">Getting started</a> ·
+  <a href="#everyday-use">Everyday use</a> ·
+  <a href="#adding-a-new-router">Adding a router</a> ·
+  <a href="ANLEITUNG.md">Deutsche Anleitung</a>
+</p>
+
+---
+
+The routers bring screens, presentation and conferencing systems onto an existing Wi-Fi, each device with its own address there. `fleet` is the program that looks after them: one file for Windows, macOS and Linux, with a menu for everyday work and commands for everything else.
+
+## Background
+
+We run screens on mobile stands, together with wireless presentation and video-conferencing systems (Barco ClickShare, Poly). These devices only have an Ethernet port, and the stands end up in rooms and corners where no network outlet is in reach. So each stand carries a small router that joins the building's Wi-Fi as a client and hands that network on to its Ethernet ports.
+
+![A media device is cabled to a router on the same stand; the router joins the existing network over Wi-Fi, and the device is reached directly at its own address](docs/overview.svg)
+
+The routers do not put the devices behind an address of their own, as a travel router normally does with NAT. relayd passes DHCP and ARP between the Wi-Fi side and the Ethernet side, so every device gets its address from the existing network and is reachable there like any cabled device. That is the point of the whole setup: we can configure and upgrade a screen or a conferencing system from our desks, wherever its stand is at the moment.
+
+A plain bridge would do the same, but a Wi-Fi client can only be bridged if the access points support it (WDS, four-address mode), and a managed campus Wi-Fi does not.
+
+That leaves a fleet of routers that are moved around, switched off with the stand, and never near a cable when something goes wrong. `fleet` is the tooling that keeps them on one firmware and one configuration, and that gets us back in when one of them has dropped out.
 
 ## What it is for
 
-The setup it was written for:
+The setup in more detail:
 
 - Each router is a Wi-Fi **client** of an existing network and uses relayd to bridge the devices on its Ethernet ports into that network. The network admits each router by its MAC address.
 - The routers are managed over Tailscale SSH. They are found by name prefix on the tailnet, so there is no inventory to maintain.
@@ -230,6 +260,7 @@ image/*.sh, image/files/  recipes run in the SDK and ImageBuilder containers, fi
 image/relayd/*.apk        relayd compiled from relayd/, one per release
 site.example/             what "fleet init" writes
 handout/                  quick start that goes into the Windows hand-over
+docs/                     the diagram in this README
 renovate.json             dependency updates, including new OpenWrt releases
 ```
 

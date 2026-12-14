@@ -2,6 +2,8 @@
 
 Diese Anleitung führt dich vom ersten Start bis zum ersten selbst aufgenommenen Router. Sie gilt für Windows, macOS und Linux. Hintergründe (warum etwas so gebaut ist, was auf solchen Routern schiefgeht) stehen in der englischen [README.md](README.md).
 
+Wozu das Ganze: Die Bildschirme auf den Rollwagen und die Präsentations- und Konferenzsysteme (ClickShare, Poly) haben nur einen LAN-Anschluss, und eine Netzwerkdose ist nicht überall in Reichweite. Deshalb sitzt auf jedem Wagen ein kleiner Router, der die Geräte ins WLAN bringt. Die Geräte bekommen dabei ihre Adressen direkt aus dem vorhandenen Netz und verschwinden nicht hinter dem Router. So erreichst du sie von deinem Arbeitsplatz aus, um sie einzurichten oder zu aktualisieren.
+
 Kurz zum Aufbau: Jeder Router hängt als WLAN-Client in einem vorhandenen Netz und reicht dieses Netz per relayd an seine LAN-Ports durch. Verwaltet wird er über Tailscale SSH. Fällt Tailscale aus, kommst du über einen Sprungrechner (Jump-Host) mit deinem eigenen SSH-Schlüssel auf den Router. Alles läuft über ein einziges Programm: `fleet`.
 
 Alles, was zu eurer Flotte gehört (Namen, Jump-Host, WLAN, vertraute Schlüssel), steht im **Site-Ordner**. Im Programm selbst und im Firmware-Image steht davon nichts.
