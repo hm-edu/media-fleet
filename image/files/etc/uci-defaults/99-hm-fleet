@@ -1,0 +1,6 @@
+#!/bin/sh
+# First boot of a fleet image: install the kit shipped in /usr/share/hm-fleet
+# into /etc/hm-fleet. Runs after the old configuration has been restored and
+# before network, wifi and tailscale start. Must never block the boot.
+sh /usr/share/hm-fleet/hm-fleet install --firstboot >/dev/null 2>&1
+exit 0

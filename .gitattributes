@@ -1,0 +1,4 @@
+# Scripts in here run on routers and in Linux containers: never CRLF.
+* text=auto eol=lf
+*.apk binary
+*.bin binary

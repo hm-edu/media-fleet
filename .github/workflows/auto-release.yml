@@ -1,0 +1,31 @@
+# Hands-off releases, the hm-edu way: once a week, and at once when a pull
+# request labelled "security" is merged, the next version is computed from
+# the conventional commits since the last tag (feat: minor, fix: patch,
+# anything else: patch) and tagged. The tag starts release.yml, which builds
+# the firmware image and publishes it together with the program.
+name: Release
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # weekly, Monday 06:00 UTC
+  pull_request:
+    types: [closed]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # scheduled/manual runs always; PR runs only for merged security PRs
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.merged == true &&
+       contains(github.event.pull_request.labels.*.name, 'security'))
+    uses: hm-edu/.github/.github/workflows/auto-release.yml@e3d0da91dc436beb5f163dc8c4c00f1cc858b98f # main
+    with:
+      # goreleaser creates the GitHub release from the tag (release.yml)
+      create_release: false
+    secrets:
+      RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+      RELEASE_APP_KEY: ${{ secrets.RELEASE_APP_KEY }}

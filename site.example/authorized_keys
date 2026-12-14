@@ -1,0 +1,6 @@
+# The public SSH keys the routers trust for root, one per line - the same
+# format as ~/.ssh/authorized_keys. "fleet key" shows yours.
+#
+# "fleet harden all" brings this list to the routers. Keys are only ever
+# added there; to withdraw one, also remove its line from
+# /etc/dropbear/authorized_keys on the routers.

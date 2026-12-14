@@ -1,0 +1,869 @@
+#!/bin/sh
+# hm-fleet - self-healing kit for a fleet of OpenWrt relay routers.
+#
+# Lives in /etc/hm-fleet/ (preserved across sysupgrade) and is also baked into
+# the fleet image under /usr/share/hm-fleet/. Works on OpenWrt 23.05 - 25.12.
+#
+#   hm-fleet install [--firstboot]   set up hooks + config (idempotent)
+#   hm-fleet check                   cron, every 5 min: heal tailscale/time/relayd
+#   hm-fleet boot                    rc.local: re-create hooks, then check
+#   hm-fleet ifup <iface>            hotplug: fix the clock once the uplink is up
+#   hm-fleet pkg-upgrade [--reinstall]   weekly cron: upgrade the allowlisted packages
+#   hm-fleet netconf                 background worker: Wi-Fi country + IPv6 layout, with rollback
+#   hm-fleet netconf-plan            list what netconf would change; changes nothing
+#   hm-fleet status                  key=value health summary
+#
+# Why each piece exists is documented in the repository README.
+
+KIT_VERSION="2026.12.14-1"
+KIT_DIR=/etc/hm-fleet
+SELF="$KIT_DIR/hm-fleet"
+STATE=/tmp/hm-fleet
+SRC="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+
+# Defaults; site values come from the config file next to this script. The
+# copy in the image has none next to it (the image is the same for every
+# site), so on first boot it reads the one that was kept across the upgrade.
+NTP_SERVERS="0.openwrt.pool.ntp.org 1.openwrt.pool.ntp.org"
+NTP_PROBES="0.openwrt.pool.ntp.org"
+MAX_OFFSET=2
+LOG_SIZE=512
+AUTO_UPGRADE_PKGS=""
+WIFI_COUNTRY=""
+LAN_IPV6=""
+CRON_LINE="*/5 * * * * $SELF check >/dev/null 2>&1"
+RC_LINE="[ -x $SELF ] && $SELF boot >/dev/null 2>&1 &"
+
+# shellcheck disable=SC1090,SC1091
+if [ -f "$SRC/config" ]; then . "$SRC/config"; elif [ -f "$KIT_DIR/config" ]; then . "$KIT_DIR/config"; fi
+
+FIRSTBOOT=
+VERBOSE=
+[ -t 1 ] && VERBOSE=1
+
+mkdir -p "$STATE"
+
+log() {
+	logger -t hm-fleet "$*" 2>/dev/null
+	[ -n "$VERBOSE" ] && echo "hm-fleet: $*"
+	return 0
+}
+
+st_get() { cat "$STATE/$1" 2>/dev/null || echo "${2:-0}"; }
+st_set() { echo "$2" > "$STATE/$1"; }
+uptime_s() { cut -d. -f1 /proc/uptime; }
+
+# True if at least $2 seconds passed since the last time this returned true.
+every() {
+	local now last
+	now=$(uptime_s)
+	last=$(st_get "every.$1" -999999)
+	[ $((now - last)) -ge "$2" ] || return 1
+	st_set "every.$1" "$now"
+}
+
+lock() {
+	local p
+	if mkdir "$STATE/lock" 2>/dev/null; then
+		echo $$ > "$STATE/lock/pid"
+		trap 'rm -rf "$STATE/lock"' EXIT
+		return 0
+	fi
+	p=$(cat "$STATE/lock/pid" 2>/dev/null)
+	[ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 1
+	rm -rf "$STATE/lock"
+	lock
+}
+
+svc() { # svc <name> <action>; never touches services during first boot
+	[ -n "$FIRSTBOOT" ] && return 0
+	[ -x "/etc/init.d/$1" ] || return 0
+	"/etc/init.d/$1" "$2" >/dev/null 2>&1
+}
+
+# ---------------------------------------------------------------- time ----
+
+# Ask one server for the offset without touching the clock.
+ntp_query() {
+	local f="$STATE/ntpq.$$" p i o
+	/usr/sbin/ntpd -dd -n -w -p "$1" > "$f" 2>&1 &
+	p=$!
+	i=0
+	while [ $i -lt 4 ]; do
+		sleep 1
+		grep -q 'offset:' "$f" && break
+		i=$((i + 1))
+	done
+	kill "$p" 2>/dev/null
+	wait "$p" 2>/dev/null
+	o=$(sed -n 's/.*offset:\([-+0-9.]*\).*/\1/p' "$f" | head -n1)
+	rm -f "$f"
+	[ -n "$o" ] && echo "$o"
+}
+
+ntp_offset() {
+	local s o
+	for s in $NTP_PROBES; do
+		o=$(ntp_query "$s")
+		[ -n "$o" ] && { echo "$o"; return 0; }
+	done
+	return 1
+}
+
+offset_ok() {
+	awk -v o="$1" -v m="$MAX_OFFSET" 'BEGIN { if (o < 0) o = -o; exit !(o <= m) }'
+}
+
+# Set the clock directly, independent of the sysntpd service.
+ntp_step() {
+	local s p i
+	for s in $NTP_PROBES; do
+		/usr/sbin/ntpd -n -q -p "$s" >/dev/null 2>&1 &
+		p=$!
+		i=0
+		while [ $i -lt 10 ] && kill -0 "$p" 2>/dev/null; do
+			sleep 1
+			i=$((i + 1))
+		done
+		if kill -0 "$p" 2>/dev/null; then
+			kill "$p" 2>/dev/null
+			wait "$p" 2>/dev/null
+		else
+			wait "$p" 2>/dev/null && return 0
+		fi
+	done
+	return 1
+}
+
+check_time() {
+	local off n
+	[ -x /usr/sbin/ntpd ] || return 0
+	off=$(ntp_offset) || {
+		st_set ntp_offset unknown
+		return 0
+	}
+	st_set ntp_offset "$off"
+	if offset_ok "$off"; then
+		st_set ntp_bad 0
+		return 0
+	fi
+	n=$(($(st_get ntp_bad) + 1))
+	st_set ntp_bad "$n"
+	if [ "$n" -le 1 ]; then
+		log "clock is off by ${off}s - restarting sysntpd"
+		svc sysntpd restart
+	else
+		log "clock still off by ${off}s - stepping it directly"
+		svc sysntpd stop
+		ntp_step && log "clock stepped" || log "direct clock step failed"
+		svc sysntpd start
+		st_set ntp_bad 0
+	fi
+}
+
+configure_ntp() {
+	local cur want s
+	want="$NTP_SERVERS"
+	cur="$(uci -q get system.ntp.server)"
+	[ "$cur" = "$want" ] && [ "$(uci -q get system.ntp.enabled)" != 0 ] && return 0
+	uci -q get system.ntp >/dev/null || uci set system.ntp=timeserver
+	uci -q delete system.ntp.server
+	for s in $want; do
+		uci add_list system.ntp.server="$s"
+	done
+	uci set system.ntp.enabled=1
+	uci commit system
+	log "ntp servers set to: $want"
+	svc sysntpd restart
+}
+
+# ----------------------------------------------------------- tailscale ----
+
+# The 25.12 package starts tailscaled with TS_NO_LOGS_NO_SUPPORT=true. Our
+# tailnet requires logging and refuses such nodes, so neutralise it wherever
+# it shows up (stock image, package upgrade, attended sysupgrade ...).
+heal_tailscale_init() {
+	local f=/etc/init.d/tailscale
+	[ -f "$f" ] || return 0
+	grep -q -e 'TS_NO_LOGS_NO_SUPPORT=true' -e '--no-logs-no-support' "$f" || return 0
+	sed -i -e 's/TS_NO_LOGS_NO_SUPPORT=true/TS_NO_LOGS_NO_SUPPORT=false/g' \
+		-e 's/[[:space:]]*--no-logs-no-support//g' "$f"
+	log "removed no-logs-no-support from $f"
+	pidof tailscaled >/dev/null 2>&1 && svc tailscale restart
+	return 0
+}
+
+ts_json() { tailscale status --json 2>/dev/null; }
+
+check_tailscale() {
+	local js state online n
+	[ -x /usr/sbin/tailscaled ] || return 0
+	heal_tailscale_init
+	[ -n "$FIRSTBOOT" ] && return 0
+
+	/etc/init.d/tailscale enabled 2>/dev/null || {
+		log "tailscale service was disabled - enabling"
+		svc tailscale enable
+	}
+	if ! pidof tailscaled >/dev/null 2>&1; then
+		log "tailscaled not running - starting"
+		svc tailscale start
+		return 0
+	fi
+
+	js="$(ts_json)"
+	state="$(echo "$js" | jsonfilter -e '@.BackendState' 2>/dev/null)"
+	online="$(echo "$js" | jsonfilter -e '@.Self.Online' 2>/dev/null)"
+	st_set ts_state "${state:-unknown}"
+	case "$state" in
+	Running)
+		if [ "$online" = true ]; then
+			st_set ts_bad 0
+			configure_tailscale_once
+			return 0
+		fi
+		;;
+	NeedsLogin | NeedsMachineAuth)
+		every ts_needslogin 3600 && log "tailscale state is $state - needs manual login"
+		return 0
+		;;
+	Stopped)
+		# someone ran "tailscale down" on purpose; do not fight it
+		return 0
+		;;
+	esac
+	n=$(($(st_get ts_bad) + 1))
+	st_set ts_bad "$n"
+	if [ "$n" -ge 3 ] && every ts_restart 3600; then
+		log "tailscale not connected (state=${state:-none} online=${online:-?}) for $n checks - restarting"
+		svc tailscale restart
+		st_set ts_bad 0
+	fi
+}
+
+# The packaged tailscale has no self-updater; a leftover auto-update pref only
+# produces "Auto-update support is disabled in this build" errors.
+configure_tailscale_once() {
+	[ -e "$STATE/ts-configured" ] && return 0
+	touch "$STATE/ts-configured"
+	[ -L /usr/sbin/tailscale ] || return 0
+	[ "$(tailscale debug prefs 2>/dev/null | jsonfilter -e '@.AutoUpdate.Apply' 2>/dev/null)" = true ] || return 0
+	tailscale set --auto-update=false >/dev/null 2>&1 && log "tailscale auto-update pref cleared (packaged build)"
+	return 0
+}
+
+# -------------------------------------------------------------- relayd ----
+
+relayd_sha() { sha256sum /usr/sbin/relayd 2>/dev/null | cut -c1-64; }
+
+check_relayd() {
+	local want
+	[ -n "$FIRSTBOOT" ] && return 0
+	# set by "fleet provision" while the router still has its LAN bridge
+	[ -e "$STATE/hold-relayd" ] && return 0
+	want="$(cat "$KIT_DIR/relayd.bin.sha256" 2>/dev/null)"
+
+	# Re-install the patched package if a foreign image replaced it. apk checks
+	# architecture and dependencies, so this is a no-op on a release the
+	# package was not built for.
+	if [ -n "$want" ] && [ -f "$KIT_DIR/relayd.apk" ] && command -v apk >/dev/null 2>&1 &&
+		[ "$(relayd_sha)" != "$want" ] && [ ! -e "$STATE/relayd-apk-tried" ]; then
+		touch "$STATE/relayd-apk-tried"
+		if apk add --allow-untrusted "$KIT_DIR/relayd.apk" >"$STATE/relayd-apk.log" 2>&1 &&
+			[ "$(relayd_sha)" = "$want" ]; then
+			log "patched relayd package re-installed"
+			svc relayd enable
+			svc relayd restart
+		else
+			log "could not install patched relayd package (see $STATE/relayd-apk.log)"
+		fi
+	fi
+
+	[ -x /etc/init.d/relayd ] || return 0
+	/etc/init.d/relayd enabled 2>/dev/null || svc relayd enable
+	if ! pidof relayd >/dev/null 2>&1; then
+		every relayd_start 900 && log "relayd not running - starting"
+		svc relayd start
+	fi
+}
+
+# ------------------------------------------------------------ packages ----
+
+ts_healthy() {
+	local js
+	js="$(ts_json)"
+	[ "$(echo "$js" | jsonfilter -e '@.BackendState' 2>/dev/null)" = Running ] &&
+		[ "$(echo "$js" | jsonfilter -e '@.Self.Online' 2>/dev/null)" = true ]
+}
+
+# "minute hour weekday" for this router. Routers upgrade on different nights
+# so that a bad package never reaches the whole fleet at once: router N on
+# weekday N mod 7 (0 = Sunday), in the 03:00 hour (router time, UTC by default).
+pkg_schedule() {
+	local n mac
+	n="$(sed -n 's/.*-0*\([0-9][0-9]*\)$/\1/p' /proc/sys/kernel/hostname)"
+	if [ -z "$n" ]; then
+		mac="$(cat /sys/class/net/eth0/address 2>/dev/null)"
+		n=$(( 0x$(echo "${mac:-00:00:00:00:00:00}" | cut -d: -f5) + 0x$(echo "${mac:-00:00:00:00:00:00}" | cut -d: -f6) ))
+	fi
+	echo "$((n * 7 % 60)) 3 $((n % 7))"
+}
+
+pkg_cron_line() {
+	local m h d
+	[ -n "$AUTO_UPGRADE_PKGS" ] && command -v apk >/dev/null 2>&1 || return 0
+	# shellcheck disable=SC2046
+	set -- $(pkg_schedule)
+	m="$1" h="$2" d="$3"
+	echo "$m $h * * $d $SELF pkg-upgrade >/dev/null 2>&1"
+}
+
+pkg_versions() { # "name-version ..." of the allowlisted packages
+	local p
+	for p in $AUTO_UPGRADE_PKGS; do
+		apk list -I "$p" 2>/dev/null | cut -d' ' -f1
+	done | tr '\n' ' '
+}
+
+# Upgrade only the allowlisted packages. The base system, kernel and relayd
+# are never touched here - they come with a new image.
+cmd_pkg_upgrade() {
+	local mode="$1" pending before i f p
+	[ -n "$AUTO_UPGRADE_PKGS" ] || return 0
+	command -v apk >/dev/null 2>&1 || return 0
+	i=0
+	while ! lock; do
+		i=$((i + 1))
+		[ $i -lt 12 ] || return 0
+		sleep 10
+	done
+	# only from a healthy state, otherwise a broken upgrade could not be told apart
+	if [ -x /usr/sbin/tailscaled ] && ! ts_healthy; then
+		log "package upgrade skipped: tailscale is not healthy"
+		return 0
+	fi
+	if ! apk update >/dev/null 2>&1; then
+		log "package upgrade skipped: package index not reachable"
+		return 0
+	fi
+	before="$(pkg_versions)"
+	if [ "$mode" = --reinstall ]; then
+		pending="$AUTO_UPGRADE_PKGS"
+		log "reinstalling: $pending"
+		# shellcheck disable=SC2086
+		apk fix --reinstall $AUTO_UPGRADE_PKGS > "$STATE/pkg-upgrade.log" 2>&1 || log "apk reported errors (see $STATE/pkg-upgrade.log)"
+	else
+		# shellcheck disable=SC2086
+		pending="$(apk upgrade --simulate $AUTO_UPGRADE_PKGS 2>/dev/null | sed -n 's/^.*Upgrading \(.*\)$/\1/p' | tr '\n' ' ')"
+		if [ -z "$pending" ]; then
+			echo "$(date +%F) up-to-date $before" > "$KIT_DIR/pkg-upgrade.last"
+			return 0
+		fi
+		log "upgrading: $pending"
+		# shellcheck disable=SC2086
+		apk upgrade $AUTO_UPGRADE_PKGS > "$STATE/pkg-upgrade.log" 2>&1 || log "apk reported errors (see $STATE/pkg-upgrade.log)"
+	fi
+
+	# apk does not overwrite files under /etc that differ from the package (our
+	# healed init script does): it leaves the new one next to it as .apk-new.
+	# Init scripts are code, so take the new one; configuration stays ours.
+	for f in /etc/init.d/*.apk-new; do
+		[ -f "$f" ] || continue
+		[ "$f" = /etc/init.d/relayd.apk-new ] && continue
+		chmod +x "$f"
+		mv "$f" "${f%.apk-new}"
+		log "took new init script ${f%.apk-new}"
+	done
+	for p in $AUTO_UPGRADE_PKGS; do
+		rm -f "/etc/config/$p.apk-new"
+	done
+	# a new tailscale package brings its init script back, logging flag included
+	case " $pending " in *" tailscale "*)
+		svc tailscale stop
+		heal_tailscale_init
+		svc tailscale start
+		;;
+	esac
+	if [ -x /usr/sbin/tailscaled ]; then
+		i=0
+		while [ $i -lt 36 ] && ! ts_healthy; do
+			sleep 5
+			i=$((i + 1))
+		done
+		if ts_healthy; then
+			log "package upgrade done: $before-> $(pkg_versions); tailscale healthy"
+			echo "$(date +%F) ok $(pkg_versions)" > "$KIT_DIR/pkg-upgrade.last"
+		else
+			log "package upgrade done: $before-> $(pkg_versions); TAILSCALE NOT HEALTHY"
+			echo "$(date +%F) TAILSCALE-NOT-HEALTHY $(pkg_versions)" > "$KIT_DIR/pkg-upgrade.last"
+		fi
+	else
+		log "package upgrade done: $before-> $(pkg_versions)"
+		echo "$(date +%F) ok $(pkg_versions)" > "$KIT_DIR/pkg-upgrade.last"
+	fi
+}
+
+# ------------------------------------------------------- configuration ----
+
+configure_system() {
+	local cur
+	cur="$(uci -q get system.@system[0].log_size)"
+	if [ "${cur:-0}" -lt "$LOG_SIZE" ] 2>/dev/null; then
+		uci set system.@system[0].log_size="$LOG_SIZE"
+		uci commit system
+		log "log_size raised to $LOG_SIZE KiB (applies at next boot)"
+	fi
+}
+
+# Routers all call themselves "OpenWrt"; use the tailnet name instead so logs,
+# prompts and DHCP leases tell them apart.
+configure_hostname() {
+	local cur name
+	[ -n "$FIRSTBOOT" ] && return 0
+	cur="$(uci -q get system.@system[0].hostname)"
+	[ "$cur" = OpenWrt ] || [ -z "$cur" ] || return 0
+	name="$(ts_json | jsonfilter -e '@.Self.DNSName' 2>/dev/null | cut -d. -f1)"
+	echo "$name" | grep -qE '^[a-z0-9][a-z0-9-]{2,62}$' || return 0
+	[ "$name" = openwrt ] && return 0
+	uci set system.@system[0].hostname="$name"
+	uci commit system
+	echo "$name" > /proc/sys/kernel/hostname
+	log "hostname set to $name"
+	install_hooks
+}
+
+wifi_sections() { uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=$1\$/\1/p"; }
+
+# The uplink is a MAC-registered network; make sure a firmware change can
+# never silently change the station MAC. No wifi reload - value is unchanged.
+pin_sta_mac() {
+	local s ifname mac
+	[ -n "$FIRSTBOOT" ] && return 0
+	for s in $(wifi_sections wifi-iface); do
+		[ "$(uci -q get "wireless.$s.mode")" = sta ] || continue
+		[ -n "$(uci -q get "wireless.$s.macaddr")" ] && continue
+		ifname="$(ubus call network.wireless status 2>/dev/null |
+			jsonfilter -e "@.*.interfaces[@.section='$s'].ifname" 2>/dev/null | head -n1)"
+		[ -n "$ifname" ] || continue
+		mac="$(cat "/sys/class/net/$ifname/address" 2>/dev/null)"
+		echo "$mac" | grep -qE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || continue
+		ip route 2>/dev/null | grep -q "^default .* dev $ifname" || continue
+		uci set "wireless.$s.macaddr=$mac"
+		uci commit wireless
+		log "pinned station MAC $mac on wireless.$s"
+	done
+}
+
+# 23.05 knew the radios as platform/18000000.wifi, 24.10+ as
+# platform/soc/18000000.wifi. An unmatched path means no uplink.
+fix_wifi_path() {
+	local s p base suffix cand seen changed
+	[ -f /etc/config/wireless ] || return 0
+	for s in $(wifi_sections wifi-device); do
+		p="$(uci -q get "wireless.$s.path")"
+		[ -n "$p" ] || continue
+		base="${p%+*}"
+		suffix="${p#"$base"}"
+		[ -e "/sys/devices/$base" ] && continue
+		cand="platform/soc/${base#platform/}"
+		[ "$cand" != "$base" ] && [ -e "/sys/devices/$cand" ] || continue
+		uci set "wireless.$s.path=$cand$suffix"
+		changed=1
+		log "wireless.$s.path: $p -> $cand$suffix"
+	done
+	[ -n "$changed" ] || return 0
+	# drop radios auto-generated for the same hardware before the path was fixed
+	seen=" "
+	for s in $(wifi_sections wifi-device); do
+		p="$(uci -q get "wireless.$s.path")"
+		[ -n "$p" ] || continue
+		case "$seen" in
+		*" $p "*)
+			for i in $(wifi_sections wifi-iface); do
+				[ "$(uci -q get "wireless.$i.device")" = "$s" ] && uci delete "wireless.$i"
+			done
+			uci delete "wireless.$s"
+			log "removed duplicate radio section $s ($p)"
+			;;
+		*) seen="$seen$p " ;;
+		esac
+	done
+	uci commit wireless
+}
+
+# ---------------------------------------------------- network settings ----
+#
+# The Wi-Fi country code and the IPv6 layout. Changing either reloads the
+# network over the very link the router is managed through, so both are made
+# as one guarded change by a detached worker ("hm-fleet netconf"): back up the
+# config, apply, wait for the uplink, and put the backup back if it stays away.
+
+NCH=0
+DRY=
+chg() { NCH=$((NCH + 1)); }
+
+uset() { # uset <key> <value>: true if the value differs (and, unless DRY, was set)
+	[ "$(uci -q get "$1")" = "$2" ] && return 1
+	[ "$DRY" = show ] && echo "set $1=$2"
+	[ -n "$DRY" ] || uci set "$1=$2"
+	return 0
+}
+
+udel() { # udel <key>: true if it exists (and, unless DRY, was deleted)
+	uci -q get "$1" >/dev/null 2>&1 || return 1
+	[ "$DRY" = show ] && echo "delete $1"
+	[ -n "$DRY" ] || uci -q delete "$1"
+	return 0
+}
+
+uplink6() { # the interface that gets the uplink's IPv6 (wan6, wwan6, ...)
+	local i
+	for i in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)=interface\$/\1/p"); do
+		[ "$(uci -q get "network.$i.proto")" = dhcpv6 ] && { echo "$i"; return 0; }
+	done
+	return 1
+}
+
+lan_ports() { # the Ethernet ports relayd bridges into the uplink
+	local p
+	for p in eth0 eth1; do
+		[ "$(uci -q get "network.$p")" = interface ] && [ "$(uci -q get "network.$p.proto")" = none ] &&
+			[ "$(uci -q get "network.$p.device")" = "$p" ] && echo "$p"
+	done
+	return 0
+}
+
+plan_wifi_country() {
+	local s
+	[ -n "$WIFI_COUNTRY" ] || return 0
+	for s in $(wifi_sections wifi-device); do
+		uset "wireless.$s.country" "$WIFI_COUNTRY" && chg
+	done
+	return 0
+}
+
+# One IPv6 layout for the whole fleet, the one "fleet provision" writes:
+# router advertisements, DHCPv6 and neighbour discovery are relayed between
+# the uplink (master) and both LAN ports, so the devices behind the router get
+# their addresses from the campus network, as they do for IPv4 through relayd.
+# LAN_IPV6=off removes the relay instead. Interface names are left alone.
+plan_ipv6() {
+	local up ports p s k
+	case "$LAN_IPV6" in relay | off) ;; *) return 0 ;; esac
+	# only on a router in relay mode; while it is provisioned the LAN bridge exists
+	[ -z "$(uci -q get network.lan)" ] || return 0
+	up="$(uplink6)" || return 0
+	ports="$(lan_ports)"
+	[ -n "$ports" ] || return 0
+
+	uset "network.$up.reqaddress" try && chg
+	uset "network.$up.reqprefix" auto && chg
+	uset "network.$up.norelease" 1 && chg
+	if [ "$LAN_IPV6" = relay ]; then
+		for s in $up $ports; do
+			uset "dhcp.$s" dhcp && chg
+			uset "dhcp.$s.interface" "$s" && chg
+			uset "dhcp.$s.ignore" 1 && chg
+			for k in ra dhcpv6 ndp; do
+				uset "dhcp.$s.$k" relay && chg
+			done
+		done
+		uset "dhcp.$up.master" 1 && chg
+		for p in $ports; do
+			udel "dhcp.$p.master" && chg
+		done
+	else
+		for s in $up $ports; do
+			udel "dhcp.$s" && chg
+		done
+	fi
+	# leftovers of the stock LAN: its own prefix on a port, its DHCP section,
+	# and the bridge that is defined but used by nothing
+	for p in $ports; do
+		udel "network.$p.ip6assign" && chg
+	done
+	udel dhcp.lan && chg
+	s="$(uci -q show network | sed -n "s/^network\.\(.*\)\.name='br-lan'\$/\1/p" | head -n1)"
+	if [ -n "$s" ] && [ "$(uci -q get "network.$s")" = device ] && [ ! -e /sys/class/net/br-lan ] &&
+		! uci -q show network | grep -q "\.device='br-lan'\$"; then
+		udel "network.$s" && chg
+	fi
+	return 0
+}
+
+netconf_want() { echo "country=$WIFI_COUNTRY ipv6=$LAN_IPV6"; }
+
+netconf_pending() {
+	[ -e "$STATE/hold-relayd" ] && return 1
+	NCH=0
+	DRY=1
+	plan_wifi_country
+	plan_ipv6
+	DRY=
+	[ "$NCH" -gt 0 ]
+}
+
+netconf_state() { # ok | pending | failed (tried, uplink did not come back, rolled back)
+	netconf_pending || { echo ok; return 0; }
+	[ "$(cat "$KIT_DIR/netconf.failed" 2>/dev/null)" = "$(netconf_want)" ] && echo failed || echo pending
+}
+
+# Default route over the Wi-Fi station, and something answers behind it.
+uplink_ok() {
+	local gw dev
+	gw="$(ip route 2>/dev/null | sed -n 's/^default via \([0-9.]*\) dev \([^ ]*\).*/\1/p' | head -n1)"
+	dev="$(ip route 2>/dev/null | sed -n 's/^default via \([0-9.]*\) dev \([^ ]*\).*/\2/p' | head -n1)"
+	[ -n "$gw" ] && [ -e "/sys/class/net/$dev/phy80211" ] || return 1
+	ping -c 1 -W 2 "$gw" >/dev/null 2>&1 || ping -c 1 -W 2 "$gw" >/dev/null 2>&1 || ntp_offset >/dev/null 2>&1
+}
+
+netconf_wait() { # true once the uplink is back and stays; gives up after 3 minutes
+	local end
+	end=$(($(uptime_s) + 180))
+	sleep 10
+	while [ "$(uptime_s)" -lt "$end" ]; do
+		if uplink_ok; then
+			sleep 5
+			uplink_ok && return 0
+		fi
+		sleep 3
+	done
+	return 1
+}
+
+cmd_netconf() {
+	local i=0 up bak="$STATE/netconf.bak"
+	# let the session or cron run that started us finish first
+	sleep 15
+	while ! lock; do
+		i=$((i + 1))
+		[ $i -le 30 ] || return 0
+		sleep 2
+	done
+	[ "$(netconf_state)" = pending ] || return 0
+	if ! uplink_ok; then
+		log "network settings differ from the fleet layout, but the uplink is not healthy - not touching them now"
+		return 0
+	fi
+	rm -rf "$bak"
+	mkdir -p "$bak" && chmod 700 "$bak" &&
+		cp /etc/config/wireless /etc/config/network /etc/config/dhcp "$bak/" || return 0
+	NCH=0
+	plan_wifi_country
+	plan_ipv6
+	uci commit wireless
+	uci commit network
+	uci commit dhcp
+	log "applying network settings ($(netconf_want), $NCH changes) - the uplink may drop for a moment"
+	reload_config
+	if netconf_wait; then
+		log "network settings applied, uplink is back (regulatory domain: $(reg_domain))"
+		rm -f "$KIT_DIR/netconf.failed"
+		# Devices that are already plugged in only ask for a router advertisement
+		# when their link comes up, and the campus network sends none unasked.
+		# Renew the IPv6 uplink once: the answer to the router's own request is
+		# relayed to the LAN ports, so the devices configure IPv6 right away.
+		# IPv4 is not touched by this.
+		if [ "$LAN_IPV6" = relay ] && up="$(uplink6)"; then
+			sleep 5
+			ifup "$up"
+		fi
+	else
+		log "uplink did NOT come back with the new network settings - restoring the previous ones"
+		cp "$bak/wireless" "$bak/network" "$bak/dhcp" /etc/config/
+		netconf_want > "$KIT_DIR/netconf.failed"
+		reload_config
+		if netconf_wait; then log "previous network settings restored, uplink is back"
+		else log "uplink still down after restoring the previous network settings"; fi
+	fi
+	rm -rf "$bak"
+}
+
+reg_domain() { iw reg get 2>/dev/null | sed -n 's/^country \([^:]*\):.*/\1/p' | head -n1; }
+
+# Start the worker when something is to be done. Never inline: the caller may
+# be an SSH session over the link that is about to drop.
+check_netconf() {
+	[ -n "$FIRSTBOOT" ] && return 0
+	[ "$(netconf_state)" = pending ] || return 0
+	every netconf_spawn 240 || return 0
+	log "network settings differ from the fleet layout ($(netconf_want)) - applying in the background"
+	if command -v setsid >/dev/null 2>&1; then
+		setsid "$SELF" netconf </dev/null >/dev/null 2>&1 &
+	else
+		(trap '' HUP; "$SELF" netconf) </dev/null >/dev/null 2>&1 &
+	fi
+	return 0
+}
+
+# --------------------------------------------------------------- hooks ----
+
+ensure_line() { # ensure_line <file> <line>
+	[ -f "$1" ] || : > "$1"
+	grep -qxF -- "$2" "$1" && return 1
+	[ -s "$1" ] && [ -n "$(tail -c1 "$1")" ] && echo >> "$1"
+	echo "$2" >> "$1"
+	return 0
+}
+
+install_hooks() {
+	local k changed want
+
+	# survive every kind of sysupgrade, including ones not built from this repo
+	ensure_line /etc/sysupgrade.conf "$KIT_DIR/" >/dev/null
+
+	# rc.local is always preserved: it brings the hooks back after an upgrade
+	if ! grep -qF "$SELF boot" /etc/rc.local 2>/dev/null; then
+		if grep -q '^exit 0' /etc/rc.local 2>/dev/null; then
+			sed -i "/^exit 0/i $RC_LINE" /etc/rc.local
+		else
+			echo "$RC_LINE" >> /etc/rc.local
+		fi
+	fi
+
+	mkdir -p /etc/crontabs
+	changed=""
+	ensure_line /etc/crontabs/root "$CRON_LINE" && changed=1
+	want="$(pkg_cron_line)"
+	if [ "$(grep -F "$SELF pkg-upgrade" /etc/crontabs/root 2>/dev/null)" != "$want" ]; then
+		grep -vF "$SELF pkg-upgrade" /etc/crontabs/root > /etc/crontabs/root.new
+		[ -n "$want" ] && echo "$want" >> /etc/crontabs/root.new
+		mv /etc/crontabs/root.new /etc/crontabs/root
+		changed=1
+	fi
+	if [ -n "$changed" ] || { [ -z "$FIRSTBOOT" ] && ! pidof crond >/dev/null 2>&1; }; then
+		svc cron enable
+		svc cron restart
+	fi
+
+	mkdir -p /etc/hotplug.d/iface
+	cat > /etc/hotplug.d/iface/95-hm-fleet <<-EOF
+		[ "\$ACTION" = ifup ] && [ -x $SELF ] && $SELF ifup "\$INTERFACE" >/dev/null 2>&1 &
+	EOF
+
+	if [ -s "$KIT_DIR/authorized_keys" ]; then
+		mkdir -p /etc/dropbear
+		while read -r k; do
+			case "$k" in '' | '#'*) continue ;; esac
+			ensure_line /etc/dropbear/authorized_keys "$k" && log "ssh key added: ${k##* }"
+		done < "$KIT_DIR/authorized_keys"
+		chmod 600 /etc/dropbear/authorized_keys
+	fi
+	return 0
+}
+
+# ------------------------------------------------------------ commands ----
+
+do_check() {
+	lock || return 0
+	check_tailscale
+	check_time
+	check_relayd
+	configure_hostname
+	check_netconf
+	st_set last_check "$(date +%s)"
+}
+
+cmd_install() {
+	[ "$1" = --firstboot ] && FIRSTBOOT=1
+	if [ "$SRC" != "$KIT_DIR" ]; then
+		mkdir -p "$KIT_DIR"
+		for f in hm-fleet config authorized_keys relayd.apk relayd.bin.sha256; do
+			[ -f "$SRC/$f" ] && cp -f "$SRC/$f" "$KIT_DIR/$f"
+		done
+		chmod 755 "$SELF"
+		chmod 700 "$KIT_DIR"
+	fi
+	install_hooks
+	fix_wifi_path
+	configure_ntp
+	configure_system
+	pin_sta_mac
+	heal_tailscale_init
+	# a new kit or new settings: one fresh attempt at the network settings
+	rm -f "$KIT_DIR/netconf.failed" "$STATE/every.netconf_spawn"
+	[ -n "$FIRSTBOOT" ] || do_check
+	log "kit $KIT_VERSION installed${FIRSTBOOT:+ (first boot)}"
+}
+
+cmd_boot() {
+	install_hooks
+	heal_tailscale_init
+	sleep 45
+	do_check
+}
+
+cmd_ifup() {
+	# only the IPv4 uplink matters; wait for routes and DNS to settle
+	[ "$(uci -q get "network.$1.proto")" = dhcp ] || return 0
+	sleep 8
+	lock || return 0
+	check_time
+	[ "$(st_get ntp_bad)" -gt 0 ] || return 0
+	sleep 20
+	check_time
+}
+
+cmd_status() {
+	local js off want sta s
+	. /etc/openwrt_release
+	js="$(ts_json)"
+	off="$(ntp_offset)" || off=unknown
+	want="$(cat "$KIT_DIR/relayd.bin.sha256" 2>/dev/null)"
+	for s in $(wifi_sections wifi-iface); do
+		[ "$(uci -q get "wireless.$s.mode")" = sta ] && sta="$s"
+	done
+	echo "kit_version=$KIT_VERSION"
+	echo "hostname=$(cat /proc/sys/kernel/hostname)"
+	echo "release=$DISTRIB_RELEASE"
+	echo "revision=$DISTRIB_REVISION"
+	echo "uptime=$(uptime_s)"
+	echo "ntp_offset=$off"
+	echo "ntp_servers=$(uci -q get system.ntp.server)"
+	echo "ts_version=$(tailscale version 2>/dev/null | head -n1)"
+	echo "ts_state=$(echo "$js" | jsonfilter -e '@.BackendState' 2>/dev/null)"
+	echo "ts_online=$(echo "$js" | jsonfilter -e '@.Self.Online' 2>/dev/null)"
+	echo "ts_name=$(echo "$js" | jsonfilter -e '@.Self.DNSName' 2>/dev/null | cut -d. -f1)"
+	echo "ts_health=$(echo "$js" | jsonfilter -e '@.Health[*]' 2>/dev/null | tr '\n' ';')"
+	echo "ts_init_nologs=$(grep -c 'TS_NO_LOGS_NO_SUPPORT=true' /etc/init.d/tailscale 2>/dev/null)"
+	echo "relayd_patched=$([ -n "$want" ] && [ "$(relayd_sha)" = "$want" ] && echo yes || echo no)"
+	echo "relayd_running=$(pidof relayd >/dev/null 2>&1 && echo yes || echo no)"
+	echo "relayd_args=$(pidof relayd >/dev/null 2>&1 && tr '\0' ' ' < "/proc/$(pidof relayd | cut -d' ' -f1)/cmdline")"
+	echo "relayed_hosts=$(ip route list table all 2>/dev/null | grep -cE '^[0-9.]+ dev eth[0-9]+ table 16800 ')"
+	echo "sta_mac=$(cat /sys/class/net/phy*-sta*/address 2>/dev/null | head -n1)"
+	echo "sta_mac_pinned=$(uci -q get "wireless.$sta.macaddr" | tr 'A-F' 'a-f')"
+	echo "uplink_ip=$(ip route 2>/dev/null | sed -n 's/^default .* src \([0-9.]*\).*/\1/p' | head -n1)"
+	s="$(grep -c . /etc/dropbear/authorized_keys 2>/dev/null)"
+	echo "ssh_keys=${s:-0}"
+	echo "root_password=$(awk -F: '$1=="root"{print ($2==""?"EMPTY":"set")}' /etc/shadow)"
+	echo "cron=$(pidof crond >/dev/null 2>&1 && grep -qF "$SELF check" /etc/crontabs/root 2>/dev/null && echo ok || echo missing)"
+	echo "rc_local=$(grep -qF "$SELF boot" /etc/rc.local 2>/dev/null && echo ok || echo missing)"
+	echo "keep=$(grep -qxF "$KIT_DIR/" /etc/sysupgrade.conf 2>/dev/null && echo ok || echo missing)"
+	echo "last_check=$(st_get last_check never)"
+	echo "pkg_auto=$AUTO_UPGRADE_PKGS"
+	echo "pkg_cron=$(grep -F "$SELF pkg-upgrade" /etc/crontabs/root 2>/dev/null | cut -d' ' -f1-5)"
+	echo "pkg_last=$(cat "$KIT_DIR/pkg-upgrade.last" 2>/dev/null)"
+	echo "wifi_country=$(reg_domain)"
+	echo "lan_ipv6=$LAN_IPV6"
+	echo "netconf=$(netconf_state)"
+	echo "overlay_free_kb=$(df -k /overlay 2>/dev/null | awk 'NR==2{print $4}')"
+}
+
+case "$1" in
+install) shift; cmd_install "$@" ;;
+check) do_check ;;
+boot) cmd_boot ;;
+ifup) cmd_ifup "$2" ;;
+pkg-upgrade) cmd_pkg_upgrade "${2:-}" ;;
+netconf) cmd_netconf ;;
+netconf-plan) # what "netconf" would change; changes nothing
+	DRY=show
+	plan_wifi_country
+	plan_ipv6 ;;
+status) cmd_status ;;
+*)
+	echo "usage: hm-fleet install [--firstboot] | check | boot | ifup <iface> | pkg-upgrade [--reinstall] | status" >&2
+	exit 2
+	;;
+esac
+exit 0

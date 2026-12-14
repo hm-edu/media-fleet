@@ -1,0 +1,29 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github>hm-edu/renovate-config:go"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "OpenWrt release the firmware image is built from",
+      "managerFilePatterns": ["/^image/firmware\\.yaml$/"],
+      "matchStrings": ["version: \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""],
+      "depNameTemplate": "openwrt/openwrt",
+      "datasourceTemplate": "github-tags",
+      "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "A new OpenWrt release is never merged by itself: relayd has to be compiled for it, and the image flashed on one router first. The tests fail on this PR until the relayd package for the new release is committed.",
+      "matchDatasources": ["github-tags"],
+      "matchPackageNames": ["openwrt/openwrt"],
+      "automerge": false,
+      "semanticCommitType": "feat",
+      "semanticCommitScope": "openwrt",
+      "labels": ["dependencies", "openwrt"],
+      "prBodyNotes": [
+        ":warning: New OpenWrt release. On this branch run `make build && ./fleet build` (compiles relayd for the release, about five minutes), commit the new package in `image/relayd/` and remove the old one. If a patch in `relayd/patches/` no longer applies, the build says so. After the merge, flash one router with the released fleet before the rest: `fleet upgrade <n>`."
+      ]
+    }
+  ]
+}

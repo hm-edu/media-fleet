@@ -1,0 +1,24 @@
+# The firmware every router runs. It is the same for every site: nothing in
+# here, and nothing in the image built from it, is specific to one network.
+# A change to this file needs a new image, that is a new release of fleet.
+
+openwrt:
+  # Quote the version: YAML reads a bare 24.10 as the number 24.1.
+  version: "25.12.6"
+  target: mediatek/filogic
+  profile: glinet_gl-mt3000
+
+# Added on top of the profile's default packages. relayd is listed so the
+# image gets its dependencies and package entry; its files are then replaced
+# by the build of relayd/ (upstream source plus the patches in this
+# repository), compiled for exactly this release.
+packages:
+  - luci
+  - luci-ssl
+  - luci-proto-relay
+  - relayd
+  - tailscale
+  - owut
+  - openssh-sftp-server
+  - tcpdump
+  - lldpd

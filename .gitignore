@@ -1,0 +1,9 @@
+# A site directory holds everything about one fleet - names, addresses,
+# trusted keys, config backups with Wi-Fi and Tailscale keys. It belongs in
+# a private repository of its own, never in this one.
+/site/
+
+# build results
+/fleet
+/fleet.exe
+/dist/

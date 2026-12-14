@@ -1,0 +1,79 @@
+fleet - Kurzanleitung für Windows
+=================================
+
+Mit fleet siehst du, wie es den Routern geht, aktualisierst sie und nimmst
+neue auf. Du brauchst dafür nur diesen Ordner und Tailscale.
+
+
+Einmal einrichten
+-----------------
+
+1. Tailscale installieren (https://tailscale.com/download) und in dem
+   Tailnet anmelden, in dem die Router sind.
+
+2. Diesen Ordner an einen festen Platz legen, zum Beispiel nach
+   Dokumente\fleet. fleet.exe und der Ordner "site" gehören zusammen.
+
+3. Doppelklick auf fleet.exe. Beim ersten Start warnt Windows ("Der
+   Computer wurde durch Windows geschützt"): "Weitere Informationen", dann
+   "Trotzdem ausführen".
+
+4. Im Menü "Show my SSH key" wählen. Hast du noch keinen Schlüssel, legt
+   fleet einen an. Angezeigt wird eine Zeile, die mit "ssh-ed25519"
+   beginnt. Schick diese eine Zeile an die Person, die die Router betreut.
+   Sie ist nicht geheim.
+
+5. Sobald dein Schlüssel verteilt ist: "Check this computer and my access".
+   Steht hinter jeder Zeile "ok", ist alles eingerichtet. Unter jeder Zeile
+   mit "FAILED" steht, was zu tun ist.
+
+
+Das Menü
+--------
+
+Mit den Pfeiltasten wählen, mit Enter bestätigen.
+
+  Status of all routers              Wie geht es den Routern?
+  Check this computer and my access  Stimmt bei mir alles?
+  Show my SSH key                    Meinen öffentlichen Schlüssel zeigen
+  Open a shell on a router           Kommandozeile auf einem Router
+  Package updates: what is waiting   Was die Router selbst aktualisieren
+  Refresh kit, settings and keys     Einstellungen und Schlüssel verteilen
+                                     (kein Neustart)
+  Upgrade: rehearse                  Upgrade proben, es wird nichts geflasht
+  Upgrade: flash routers             Router aktualisieren, einer nach dem
+                                     anderen; hält beim ersten Problem an
+  Set up a new router                Neuen Router aufnehmen (siehe unten)
+
+Router gibst du als Nummern an: 3 oder 3 5 7 oder all.
+
+Bei einem Upgrade sind die Geräte hinter einem Router zwei bis drei Minuten
+offline.
+
+
+Neuen Router aufnehmen
+----------------------
+
+1. Deinen Rechner per Kabel an einen LAN-Port des Routers hängen.
+2. Im Menü "Set up a new router" wählen und die Nummer eingeben, die der
+   Router bekommen soll.
+3. fleet zeigt die MAC-Adresse des Routers und fragt dann nach dem
+   WLAN-Schlüssel für diese Adresse und nach einem Root-Passwort. Den
+   Anmelde-Link für Tailscale, der danach erscheint, im Browser öffnen.
+
+Bleibt fleet unterwegs stehen, ist nichts verloren: Ursache beheben und
+dasselbe noch einmal starten.
+
+
+Ohne Menü
+---------
+
+In der Eingabeaufforderung oder PowerShell, in diesem Ordner:
+
+  fleet status
+  fleet upgrade --check 3
+  fleet upgrade 3
+  fleet ssh 3
+  fleet --help
+
+Die ausführliche Anleitung steht in ANLEITUNG.md in diesem Ordner.

@@ -1,0 +1,23 @@
+--- a/dhcp.c
++++ b/dhcp.c
+@@ -48,7 +48,8 @@
+ 	uint32_t xit;
+ 	uint16_t secs, flags;
+ 	struct in_addr ciaddr, yiaddr, siaddr, giaddr;
+-	unsigned char chaddr[16];
++	unsigned char chaddr[6];
++	unsigned char padding[10];
+ 	unsigned char sname[64];
+ 	unsigned char file[128];
+ 	uint32_t cookie;
+@@ -175,6 +176,10 @@
+ 
+ 	udp->check = htons(~sum);
+ 
++	if (dhcp->op != 1) {
++		memcpy(pkt->eth.ether_dhost, dhcp->chaddr, 6);
++	}
++
+ 	relayd_forward_bcast_packet(rif, data, len);
+ 
+ 	return true;

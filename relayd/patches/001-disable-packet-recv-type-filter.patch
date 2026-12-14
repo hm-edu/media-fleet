@@ -1,0 +1,22 @@
+--- a/main.c
++++ b/main.c
+@@ -524,7 +524,7 @@
+ 	struct ifreq ifr;
+ 	int fd = rif->fd.fd;
+ #ifdef PACKET_RECV_TYPE
+-	unsigned int pkt_type;
++	// unsigned int pkt_type;
+ #endif
+ 
+ 	fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ARP));
+@@ -590,8 +590,8 @@
+ 	}
+ 
+ #ifdef PACKET_RECV_TYPE
+-	pkt_type = (1 << PACKET_BROADCAST) | (1 << PACKET_MULTICAST);
+-	setsockopt(fd, SOL_PACKET, PACKET_RECV_TYPE, &pkt_type, sizeof(pkt_type));
++	// pkt_type = (1 << PACKET_BROADCAST) | (1 << PACKET_MULTICAST);
++	// setsockopt(fd, SOL_PACKET, PACKET_RECV_TYPE, &pkt_type, sizeof(pkt_type));
+ #endif
+ 
+ 	uloop_fd_add(&rif->bcast_fd, ULOOP_READ | ULOOP_EDGE_TRIGGER);

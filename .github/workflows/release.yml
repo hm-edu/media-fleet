@@ -1,0 +1,40 @@
+# A tag v* publishes a release: the fleet program for every platform and the
+# firmware image it flashes. The image's checksum is compiled into the
+# program, so a released fleet only ever flashes the image built here.
+# The tags come from auto-release.yml; one pushed by hand works the same.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Test
+        run: go vet ./... && go test ./...
+      - name: Build the firmware image
+        # --reproduce compiles relayd from relayd/ and fails unless the result
+        # is the package in image/relayd/ that fleet carries. The image goes
+        # outside the checkout so the tree stays clean for goreleaser.
+        run: |
+          go run ./cmd/fleet build --reproduce --out "$RUNNER_TEMP/image"
+          image="$(ls "$RUNNER_TEMP"/image/*-squashfs-sysupgrade.bin)"
+          echo "IMAGE_FILE=$image" >> "$GITHUB_ENV"
+          echo "IMAGE_SHA256=$(sha256sum "$image" | cut -c1-64)" >> "$GITHUB_ENV"
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
+        with:
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

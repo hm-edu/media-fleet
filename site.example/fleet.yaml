@@ -1,0 +1,48 @@
+# Settings of one fleet. Everything fleet knows about your routers and your
+# network is in this directory; keep it in a private repository.
+# Personal overrides (for example your own ssh_key) go into fleet.local.yaml,
+# which is not shared. Every setting can also come from the environment:
+# FLEET_SSH_KEY, FLEET_JUMP_HOST, ...
+
+# The routers are the tailnet machines whose name starts with this.
+prefix: router-
+
+# A machine on the tailnet that also reaches the routers' uplink addresses.
+# It is the second way in when a router has fallen off the tailnet, and no
+# router is flashed without it. You need SSH access to it (Tailscale SSH, or
+# an ordinary sshd that knows your key).
+jump:
+  host: jumphost
+  user: root
+
+# Your private key, for the second way in. It never leaves your machine;
+# the routers trust the public keys listed in authorized_keys.
+# Default: ~/.ssh/id_ed25519  ("fleet key" creates one and shows the public half)
+#ssh_key: ~/.ssh/id_ed25519
+
+# For "fleet provision": the Wi-Fi the routers use as their uplink, and the
+# Tailscale tags a new router asks for.
+provision:
+  ssid: example-wifi
+  tailscale_tags: ""        # e.g. tag:router
+
+# What every router is told. "fleet harden all" brings changes to the
+# routers; nothing here needs a new image.
+router:
+  # Time servers the routers use, and the ones their clock is compared with.
+  # A router with a wrong clock cannot talk to Tailscale, so name servers
+  # that are reachable from the routers' network.
+  ntp_servers: [0.openwrt.pool.ntp.org, 1.openwrt.pool.ntp.org]
+  ntp_probes: [0.openwrt.pool.ntp.org]
+  max_clock_offset: 2       # seconds before the clock is set hard
+  log_size: 512             # KiB of system log kept in memory
+  # Packages the routers upgrade by themselves once a week ([] = none).
+  auto_upgrade_packages: [tailscale]
+  # Wi-Fi regulatory domain, two letters ("" = leave as it is).
+  wifi_country: ""
+  # IPv6 for the devices behind a router: relay (pass on the uplink's
+  # router advertisements), off, or "" to leave it as it is.
+  lan_ipv6: ""
+
+# Only for "fleet build": docker or podman, if not found by itself.
+#docker: podman

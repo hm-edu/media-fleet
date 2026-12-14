@@ -1,0 +1,40 @@
+# Used by .github/workflows/release.yml, which builds the firmware image
+# first and passes its path and checksum in IMAGE_FILE and IMAGE_SHA256.
+version: 2
+project_name: fleet
+
+builds:
+  - main: ./cmd/fleet
+    binary: fleet
+    env:
+      - CGO_ENABLED=0
+    goos: [windows, linux, darwin]
+    goarch: [amd64, arm64]
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X main.version={{ .Tag }}
+      - -X main.releaseRepo={{ .Env.GITHUB_REPOSITORY }}
+      - -X main.imageSHA256={{ .Env.IMAGE_SHA256 }}
+
+# plain programs, no archives: fleet-windows-amd64.exe, fleet-linux-arm64, ...
+archives:
+  - formats: [binary]
+    name_template: "fleet-{{ .Os }}-{{ .Arch }}"
+
+checksum:
+  name_template: sha256sums.txt
+  extra_files:
+    - glob: "{{ .Env.IMAGE_FILE }}"
+
+release:
+  extra_files:
+    - glob: "{{ .Env.IMAGE_FILE }}"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"

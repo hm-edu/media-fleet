@@ -1,0 +1,7 @@
+# config backups hold Wi-Fi keys and Tailscale node keys
+backups/
+# downloaded or locally built firmware
+image/
+logs/
+# personal settings (your own ssh_key)
+fleet.local.yaml
