@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 290" width="880" height="290" role="img" aria-labelledby="t d" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="t">How a router connects the devices on a mobile stand</title>
+  <desc id="d">A media device with only an Ethernet port is cabled to a router on the same mobile stand. The router joins the existing network over Wi-Fi and relays it, so the device gets an address of its own there and is reached directly. The routers themselves are managed with fleet over Tailscale.</desc>
+  <defs>
+    <marker id="blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 10 5 0 10z" fill="#0969da"/>
+    </marker>
+    <marker id="purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 10 5 0 10z" fill="#8250df"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="879" height="289" rx="10" fill="#ffffff" stroke="#d0d7de"/>
+
+  <!-- the stand -->
+  <rect x="24" y="30" width="400" height="148" rx="10" fill="#f6f8fa" stroke="#8c959f" stroke-dasharray="5 4"/>
+  <text x="40" y="52" font-size="12" fill="#57606a">Mobile stand</text>
+
+  <!-- links -->
+  <g fill="none" stroke="#24292f" stroke-width="2">
+    <path d="M194 112H254"/>
+    <path d="M404 112H524" stroke-dasharray="2 5" stroke-linecap="round"/>
+    <path d="M674 112H714"/>
+  </g>
+  <g font-size="11" fill="#57606a" text-anchor="middle">
+    <text x="224" y="103">Ethernet</text>
+    <text x="474" y="103">Wi-Fi</text>
+  </g>
+
+  <!-- boxes -->
+  <g fill="#ffffff" stroke="#24292f" stroke-width="1.5">
+    <rect x="44" y="74" width="150" height="76" rx="8"/>
+    <rect x="254" y="74" width="150" height="76" rx="8" fill="#ddf4ff" stroke="#0969da"/>
+    <rect x="524" y="74" width="150" height="76" rx="8"/>
+    <rect x="714" y="74" width="142" height="76" rx="8"/>
+  </g>
+  <g text-anchor="middle" fill="#24292f">
+    <g font-size="13" font-weight="600">
+      <text x="119" y="100">Media device</text>
+      <text x="329" y="100">Router</text>
+      <text x="599" y="100">Existing network</text>
+      <text x="785" y="100">Your desk</text>
+    </g>
+    <g font-size="11" fill="#57606a">
+      <text x="119" y="119">screen, ClickShare, Poly</text>
+      <text x="119" y="135">Ethernet port only</text>
+      <text x="329" y="119">Wi-Fi client</text>
+      <text x="329" y="135">relays with relayd</text>
+      <text x="599" y="119">Wi-Fi, DHCP, routing</text>
+      <text x="599" y="135">hands out the addresses</text>
+      <text x="785" y="119">configuration,</text>
+      <text x="785" y="135">upgrades</text>
+    </g>
+  </g>
+
+  <!-- management of the router -->
+  <path d="M750 150V208H329V153" fill="none" stroke="#8250df" stroke-width="1.5" stroke-dasharray="6 4" marker-end="url(#purple)"/>
+  <text x="540" y="200" font-size="11" fill="#8250df" text-anchor="middle">fleet manages the routers over Tailscale</text>
+
+  <!-- access to the device -->
+  <path d="M785 150V260H119V153" fill="none" stroke="#0969da" stroke-width="2" marker-end="url(#blue)"/>
+  <text x="452" y="252" font-size="12" font-weight="600" fill="#0969da" text-anchor="middle">each device has its own address in the existing network and is reached directly</text>
+</svg>
