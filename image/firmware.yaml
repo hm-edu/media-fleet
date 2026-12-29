@@ -4,7 +4,7 @@
 
 openwrt:
   # Quote the version: YAML reads a bare 24.10 as the number 24.1.
-  version: "25.12.6"
+  version: "25.12.7"
   target: mediatek/filogic
   profile: glinet_gl-mt3000
 
